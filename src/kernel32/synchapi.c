@@ -9,10 +9,7 @@
 #define THREAD_WAIT_OBJECTS 3
 #endif
 
-NTSYSAPI
-NTSTATUS
-NTAPI
-ZwCreateSemaphore(
+typedef NTSTATUS (NTAPI *PLDK_ZW_CREATE_SEMAPHORE)(
     _Out_ PHANDLE SemaphoreHandle,
     _In_ ACCESS_MASK DesiredAccess,
     _In_opt_ POBJECT_ATTRIBUTES ObjectAttributes,
@@ -20,13 +17,19 @@ ZwCreateSemaphore(
     _In_ LONG MaximumCount
     );
 
-NTSYSAPI
+NTKERNELAPI
 NTSTATUS
 NTAPI
-ZwReleaseSemaphore(
-    _In_ HANDLE SemaphoreHandle,
-    _In_ LONG ReleaseCount,
-    _Out_opt_ PLONG PreviousCount
+ObCreateObject(
+    _In_ KPROCESSOR_MODE ProbeMode,
+    _In_ POBJECT_TYPE ObjectType,
+    _In_ POBJECT_ATTRIBUTES ObjectAttributes,
+    _In_ KPROCESSOR_MODE OwnershipMode,
+    _In_opt_ PVOID ParseContext,
+    _In_ ULONG ObjectBodySize,
+    _In_ ULONG PagedPoolCharge,
+    _In_ ULONG NonPagedPoolCharge,
+    _Outptr_ PVOID *Object
     );
 
 #ifdef ALLOC_PRAGMA
@@ -549,6 +552,72 @@ ReleaseMutex (
     return FALSE;
 }
 
+static NTSTATUS
+LdkpCreateSemaphore (
+    _Out_ PHANDLE Handle,
+    _In_ ACCESS_MASK Access,
+    _In_ POBJECT_ATTRIBUTES Attributes,
+    _In_ LONG InitialCount,
+    _In_ LONG MaximumCount
+    )
+{
+    UNICODE_STRING RoutineName = RTL_CONSTANT_STRING(L"ZwCreateSemaphore");
+    PLDK_ZW_CREATE_SEMAPHORE Create = (PLDK_ZW_CREATE_SEMAPHORE)
+        MmGetSystemRoutineAddress(&RoutineName);
+    PKSEMAPHORE Semaphore;
+    NTSTATUS Status;
+
+    if (Create != NULL) {
+        return Create(Handle, Access, Attributes, InitialCount, MaximumCount);
+    }
+
+    // Downlevel kernels expose the semaphore object type but not the Zw entry.
+    // Use a native handle so naming, security, waits and duplication all use
+    // the same object manager as the native create path.
+    Status = ObCreateObject(KernelMode, *ExSemaphoreObjectType, Attributes,
+                            KernelMode, NULL, sizeof(KSEMAPHORE), 0, 0,
+                            (PVOID *)&Semaphore);
+    if (!NT_SUCCESS(Status)) {
+        return Status;
+    }
+    KeInitializeSemaphore(Semaphore, InitialCount, MaximumCount);
+    // ObInsertObject consumes the creation reference, including on failure.
+    return ObInsertObject(Semaphore, NULL, Access, 0, NULL, Handle);
+}
+
+static NTSTATUS
+LdkpReleaseSemaphore (
+    _In_ HANDLE Handle,
+    _In_ LONG Count,
+    _Out_opt_ PLONG PreviousCount
+    )
+{
+    PKSEMAPHORE Semaphore;
+    NTSTATUS Status;
+    LONG Previous;
+
+    if (Count <= 0) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    Status = ObReferenceObjectByHandle(Handle, SEMAPHORE_MODIFY_STATE,
+                                       *ExSemaphoreObjectType,
+                                       ObIsKernelHandle(Handle) ? KernelMode : UserMode,
+                                       (PVOID *)&Semaphore, NULL);
+    if (!NT_SUCCESS(Status)) {
+        return Status;
+    }
+    __try {
+        Previous = KeReleaseSemaphore(Semaphore, SEMAPHORE_INCREMENT, Count, FALSE);
+        if (PreviousCount != NULL) {
+            *PreviousCount = Previous;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        Status = GetExceptionCode();
+    }
+    ObDereferenceObject(Semaphore);
+    return Status;
+}
+
 WINBASEAPI
 _Ret_maybenull_
 HANDLE
@@ -599,7 +668,7 @@ CreateSemaphoreExW (
         }
     }
 
-    Status = ZwCreateSemaphore( &Handle,
+    Status = LdkpCreateSemaphore( &Handle,
                                 (ACCESS_MASK)dwDesiredAccess,
                                 &ObjectAttributes,
                                 lInitialCount,
@@ -629,7 +698,7 @@ ReleaseSemaphore (
 
     PAGED_CODE();
 
-    Status = ZwReleaseSemaphore( hSemaphore,
+    Status = LdkpReleaseSemaphore( hSemaphore,
                                  lReleaseCount,
                                  lpPreviousCount );
     if (NT_SUCCESS(Status)) {
@@ -1349,7 +1418,7 @@ SignalObjectAndWait (
                              NULL );
     }
     if (Status == STATUS_OBJECT_TYPE_MISMATCH) {
-        Status = ZwReleaseSemaphore( hObjectToSignal,
+        Status = LdkpReleaseSemaphore( hObjectToSignal,
                                      1,
                                      NULL );
     }
