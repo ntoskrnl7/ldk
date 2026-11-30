@@ -1317,6 +1317,7 @@ KernelObjectSynchronizationApiTest(
     HANDLE WaitEvent = NULL;
     HANDLE SignalEvent = NULL;
     HANDLE Semaphore = NULL;
+    HANDLE SemaphoreCopy = NULL;
     HANDLE SignalSemaphore = NULL;
     HANDLE Mutex = NULL;
     HANDLE NamedMutex = NULL;
@@ -1381,7 +1382,18 @@ KernelObjectSynchronizationApiTest(
         goto Cleanup;
     }
 
-    if (! ReleaseSemaphore( Semaphore,
+    if (! DuplicateHandle(GetCurrentProcess(), Semaphore, GetCurrentProcess(),
+                          &SemaphoreCopy, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+        fprintf(stderr, "[Failed] DuplicateHandle(semaphore) ErrorCode = %lu\n", GetLastError());
+        goto Cleanup;
+    }
+    if (ReleaseSemaphore(SemaphoreCopy, 3, &PreviousCount) ||
+        GetLastError() != ERROR_TOO_MANY_POSTS || PreviousCount != -1 ||
+        WaitForSingleObject(Semaphore, 0) != WAIT_TIMEOUT) {
+        fprintf(stderr, "[Failed] Semaphore limit did not preserve the count\n");
+        goto Cleanup;
+    }
+    if (! ReleaseSemaphore( SemaphoreCopy,
                             1,
                             &PreviousCount ) ||
         PreviousCount != 0) {
@@ -1663,6 +1675,9 @@ Cleanup:
     }
     if (SignalSemaphore) {
         CloseHandle( SignalSemaphore );
+    }
+    if (SemaphoreCopy) {
+        CloseHandle( SemaphoreCopy );
     }
     if (SignalEvent) {
         CloseHandle( SignalEvent );
